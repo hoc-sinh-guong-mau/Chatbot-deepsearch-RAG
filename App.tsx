@@ -1,9 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { sendMessageToGemini } from './services/geminiService';
-import { ChatMessage as ChatMessageType, Sender, ActivityLog, Attachment } from './types';
+import { ChatMessage as ChatMessageType, Sender, ActivityLog, Attachment, ChatMode } from './types';
 import { ChatMessage } from './components/ChatMessage';
 import { ReportViewer } from './components/ReportViewer';
 import { Content } from '@google/genai';
+import { sendMessageRAG } from './services/ragService'; // <— thêm dòng này
+
 
 const App: React.FC = () => {
   const [input, setInput] = useState('');
@@ -36,7 +38,7 @@ const App: React.FC = () => {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      handleSend(); // luôn gửi RAG
     }
   };
 
@@ -117,10 +119,10 @@ const App: React.FC = () => {
     });
   };
 
-  const handleSend = async () => {
+  const handleSendInternal = async (mode: ChatMode) => {
     if ((!input.trim() && attachments.length === 0) || isProcessingRef.current) return;
 
-    const userText = input.trim();
+    const rawUserText = input.trim();
     const currentAttachments = [...attachments];
 
     setInput('');
@@ -128,49 +130,70 @@ const App: React.FC = () => {
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
     isProcessingRef.current = true;
 
+    const logicalUserText =
+      rawUserText || (currentAttachments.length > 0 ? 'Phân tích file đính kèm' : '');
+
     // 1. Add User Message
     const newUserMessage: ChatMessageType = {
       id: Date.now().toString(),
       sender: Sender.User,
-      text: userText,
-      attachments: currentAttachments
+      text: logicalUserText,
+      attachments: currentAttachments,
     };
 
-    // 2. Add Placeholder Model Message
+    // 2. Add Placeholder Model Message (kèm activity đầu tiên)
+    const firstActivity: ActivityLog = {
+      id: Date.now().toString() + Math.random(),
+      type: 'thinking',
+      message: mode === 'deep' ? 'Tiếp nhận yêu cầu Deepsearch...' : 'Tiếp nhận yêu cầu RAG...',
+      timestamp: Date.now(),
+    };
+
     const placeholderModelMessage: ChatMessageType = {
       id: (Date.now() + 1).toString(),
       sender: Sender.Model,
       text: '',
       isThinking: true,
-      activities: []
+      activities: [firstActivity],
     };
 
     setMessages(prev => [...prev, newUserMessage, placeholderModelMessage]);
-    // Auto-select the new message placeholder so the user sees the loading state in the report view if desired, 
-    // OR wait until it has content. Let's wait until content arrives to select it, or select it now to show "Thinking".
-    // For now, let's NOT select it immediately to keep the previous report visible until new one is ready, 
-    // OR select it to show progress. Let's select it when it's done.
 
     try {
-      // Step 1: Initial State
-      addActivityToLastMessage("Tiếp nhận dữ liệu...", 'thinking');
+      let response: { text: string; sources: any[] };
 
-      // Step 2: Call the Deep Research Service
-      const response = await sendMessageToGemini(
-        historyRef.current,
-        userText || (currentAttachments.length > 0 ? "Phân tích file đính kèm" : ""),
-        currentAttachments,
-        (status) => {
-          let type: ActivityLog['type'] = 'thinking';
-          if (status.includes("tìm kiếm") || status.includes("nghiên cứu")) type = 'search';
-          if (status.includes("tổng hợp") || status.includes("viết")) type = 'reading';
+      if (mode === 'deep') {
+        // Deepsearch = Gemini + Google Search
+        response = await sendMessageToGemini(
+          historyRef.current,
+          logicalUserText,
+          currentAttachments,
+          status => {
+            let type: ActivityLog['type'] = 'thinking';
+            const lower = status.toLowerCase();
+            if (
+              lower.includes('tìm kiếm') ||
+              lower.includes('search') ||
+              lower.includes('nghiên cứu')
+            ) {
+              type = 'search';
+            } else if (
+              lower.includes('tổng hợp') ||
+              lower.includes('viết') ||
+              lower.includes('synthesize')
+            ) {
+              type = 'reading';
+            }
+            addActivityToLastMessage(status, type);
+          }
+        );
+      } else {
+        // RAG = gọi backend của bạn
+        addActivityToLastMessage('Đang truy vấn RAG trong tài liệu...', 'search');
+        response = await sendMessageRAG(historyRef.current, logicalUserText, currentAttachments);
+      }
 
-          addActivityToLastMessage(status, type);
-        }
-      );
-
-      // Step 3: Finalize
-      addActivityToLastMessage("Hoàn tất báo cáo.", 'done');
+      addActivityToLastMessage('Hoàn tất báo cáo.', 'done');
 
       setMessages(prev => {
         const newMessages = [...prev];
@@ -183,11 +206,13 @@ const App: React.FC = () => {
         return newMessages;
       });
 
-      // Auto-select the finished message
       setSelectedMessageId(placeholderModelMessage.id);
 
-      // Update history (Construct history carefully with attachments)
-      const userParts: any[] = [{ text: userText }];
+      // Cập nhật history cho vòng sau (cho Gemini / RAG future)
+      const userParts: any[] = [];
+      if (logicalUserText) {
+        userParts.push({ text: logicalUserText });
+      }
       currentAttachments.forEach(att => {
         userParts.push({ inlineData: { mimeType: att.mimeType, data: att.data } });
       });
@@ -196,15 +221,18 @@ const App: React.FC = () => {
         { role: 'user', parts: userParts },
         { role: 'model', parts: [{ text: response.text }] }
       );
-
     } catch (error) {
+      console.error(error);
       setMessages(prev => {
         const newMessages = [...prev];
         const lastMsg = newMessages[newMessages.length - 1];
         if (lastMsg) {
           lastMsg.isError = true;
           lastMsg.isThinking = false;
-          lastMsg.text = "Xin lỗi, hệ thống gặp sự cố khi đang nghiên cứu sâu. Vui lòng thử lại.";
+          lastMsg.text =
+            mode === 'deep'
+              ? 'Xin lỗi, Deepsearch gặp sự cố. Vui lòng thử lại.'
+              : 'Xin lỗi, hệ thống RAG gặp sự cố. Vui lòng thử lại.';
         }
         return newMessages;
       });
@@ -212,6 +240,9 @@ const App: React.FC = () => {
       isProcessingRef.current = false;
     }
   };
+
+  const handleSend = () => handleSendInternal('rag');
+  const handleDeepSearch = () => handleSendInternal('deep');
 
   const startNewChat = () => {
     setMessages([]);
@@ -377,7 +408,21 @@ const App: React.FC = () => {
                 style={{ minHeight: '56px' }}
               />
 
-              <div className="absolute right-2 bottom-2">
+              <div className="absolute right-2 bottom-2 flex gap-2 items-center">
+                {/* Nút Deepsearch */}
+                <button
+                  onClick={handleDeepSearch}
+                  disabled={(!input.trim() && attachments.length === 0) || isProcessingRef.current}
+                  className={`px-3 h-10 rounded-full text-xs font-medium border transition-all duration-200 ${(input.trim() || attachments.length > 0) && !isProcessingRef.current
+                      ? 'border-[#7cacf8] text-[#e3e3e3] bg-[#1e1f20] hover:bg-[#252627]'
+                      : 'border-[#3c4043] text-[#9aa0a6] bg-[#1e1f20] cursor-default opacity-70'
+                    }`}
+                  title="Deepsearch: dùng AI + Google Search để nghiên cứu sâu"
+                >
+                  Deepsearch
+                </button>
+
+                {/* Nút gửi (RAG) */}
                 <button
                   onClick={handleSend}
                   disabled={(!input.trim() && attachments.length === 0) || isProcessingRef.current}

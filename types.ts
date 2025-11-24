@@ -8,6 +8,9 @@ export interface WebSource {
   title: string;
 }
 
+export type ChatMode = 'rag' | 'deep';
+
+
 export interface GroundingChunk {
   web?: WebSource;
 }
